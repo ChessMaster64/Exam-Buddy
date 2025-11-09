@@ -1,0 +1,9 @@
+fastapi
+uvicorn[standard]
+boto3
+pydantic
+python-multipart
+psycopg[binary] # if your RDS is PostgreSQL
+pymysql # if your RDS is MySQL
+httpx
+sqlalchemy

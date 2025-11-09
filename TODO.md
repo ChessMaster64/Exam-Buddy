@@ -1,0 +1,5 @@
+- [x] Fix citations type in chat/page.tsx
+- [x] Fix template literals in lib/api.ts
+- [x] Fix template literals in lib/mocks.ts
+- [x] Fix types and template literals in practice/page.tsx
+- [x] Run npm run lint to verify fixes

@@ -1,0 +1,8 @@
+fastapi
+uvicorn[standard]
+boto3
+pydantic
+python-multipart
+aiosqlite
+psycopg[binary] # if using PostgreSQL
+pymysql # if using MySQL
