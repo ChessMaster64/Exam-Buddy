@@ -1,5 +1,6 @@
 "use client";
-import { useState } from "react";
+import { useState, CSSProperties } from "react";
+import { BASE } from "../lib/api";
 
 interface Flashcard {
   id: string;
@@ -29,7 +30,7 @@ export default function FlashcardsPage() {
       formData.append("file", file);
       formData.append("userId", "user-123"); // Replace with actual user ID
 
-      const res = await fetch("http://127.0.0.1:8001/api/upload", {
+      const res = await fetch(`${BASE || "http://127.0.0.1:8001"}/api/upload`, {
         method: "POST",
         body: formData,
       });
@@ -58,7 +59,7 @@ export default function FlashcardsPage() {
       const formData = new FormData();
       formData.append("docId", docId);
       formData.append("count", String(count));
-      const res = await fetch("http://127.0.0.1:8001/api/flashcards", {
+      const res = await fetch(`${BASE || "http://127.0.0.1:8001"}/api/flashcards`, {
         method: "POST",
         body: formData,
       });
@@ -88,6 +89,16 @@ export default function FlashcardsPage() {
   };
 
   const currentCard = flashcards[currentIndex];
+
+  const cardWrapperStyle: CSSProperties = { perspective: "1200px" };
+  const frontFaceStyle: CSSProperties = {
+    backfaceVisibility: "hidden",
+    WebkitBackfaceVisibility: "hidden",
+  };
+  const backFaceStyle: CSSProperties = {
+    ...frontFaceStyle,
+    transform: "rotateY(180deg)",
+  };
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
@@ -146,31 +157,37 @@ export default function FlashcardsPage() {
           {/* Flashcard */}
           <div
             onClick={() => setIsFlipped(!isFlipped)}
-            className="relative h-64 cursor-pointer perspective-1000"
+            style={cardWrapperStyle}
+            className="h-64 w-full cursor-pointer"
           >
             <div
-              className={`relative w-full h-full transition-transform duration-500 transform-style-3d ${
-                isFlipped ? "rotate-y-180" : ""
-              }`}
+              style={{
+                transformStyle: "preserve-3d",
+                transition: "transform 0.6s ease",
+                transform: isFlipped ? "rotateY(180deg)" : "rotateY(0deg)",
+              }}
+              className="relative h-full w-full"
             >
-              {/* Front */}
-              <div className="absolute inset-0 backface-hidden rounded-lg border border-neutral-800 bg-neutral-900 p-8 flex items-center justify-center">
-                <div className="text-center">
-                  <p className="text-2xl font-medium text-neutral-100">{currentCard.front}</p>
-                  <p className="text-sm text-neutral-500 mt-4">Click to flip</p>
-                </div>
+              <div
+                style={frontFaceStyle}
+                className="absolute inset-0 flex flex-col items-center justify-center rounded-lg border border-neutral-800 bg-neutral-900 px-6 py-8 text-center shadow-[inset_0_1px_0_rgba(255,255,255,0.03),0_2px_10px_rgba(0,0,0,0.35)]"
+              >
+                <p className="text-2xl font-medium text-neutral-100 whitespace-pre-wrap">{currentCard.front}</p>
+                <p className="mt-4 text-sm text-neutral-500">Click to reveal answer</p>
               </div>
-
-              {/* Back */}
-              <div className="absolute inset-0 backface-hidden rotate-y-180 rounded-lg border border-neutral-800 bg-neutral-800 p-8 flex flex-col items-center justify-center">
-                <p className="text-lg text-neutral-100 mb-4">
+              <div
+                style={backFaceStyle}
+                className="absolute inset-0 flex flex-col items-center justify-center rounded-lg border border-neutral-800 bg-neutral-800 px-6 py-8 text-center shadow-[inset_0_1px_0_rgba(255,255,255,0.03),0_2px_10px_rgba(0,0,0,0.35)]"
+              >
+                <p className="text-xl text-neutral-100 whitespace-pre-wrap">
                   {currentCard.back ? currentCard.back : "No answer provided."}
                 </p>
                 {currentCard.references && currentCard.references.length > 0 && (
-                  <div className="text-sm text-neutral-400">
+                  <div className="mt-4 text-xs text-neutral-400">
                     References: {currentCard.references.map((r) => `Page ${r.page}`).join(", ")}
                   </div>
                 )}
+                <p className="mt-4 text-sm text-neutral-500">Click to view prompt</p>
               </div>
             </div>
           </div>

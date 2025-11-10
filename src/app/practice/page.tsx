@@ -1,6 +1,6 @@
 "use client";
 import { useMemo, useState } from "react";
-import { getUserId } from "../lib/api";
+import { BASE, getUserId, saveAttempt } from "../lib/api";
 
 interface QuizItem {
   id: string;
@@ -21,6 +21,11 @@ export default function PracticePage() {
   const [uploading, setUploading] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [questionCount, setQuestionCount] = useState<number>(5);
+  const [difficulty, setDifficulty] = useState<string>("medium");
+  const [questionType, setQuestionType] = useState<string>("auto"); // mcq | true_false | short_answer | auto
+  const [submitted, setSubmitted] = useState<boolean>(false);
+  const [score, setScore] = useState<number | null>(null);
   const userId = useMemo(() => getUserId(), []);
 
   // No topics: PDF-only mode
@@ -29,15 +34,15 @@ export default function PracticePage() {
     const file = e.target.files?.[0];
     if (!file) return;
     setPdfFile(file);
-  setQuiz([]);
-  setSelectedAnswers({});
-  setErrorMessage(null);
+    setQuiz([]);
+    setSelectedAnswers({});
+    setErrorMessage(null);
     setUploading(true);
     try {
       const formData = new FormData();
       formData.append("file", file);
       formData.append("userId", userId);
-      const response = await fetch("http://127.0.0.1:8001/api/upload", {
+      const response = await fetch(`${BASE || "http://127.0.0.1:8001"}/api/upload`, {
         method: "POST",
         body: formData,
       });
@@ -61,13 +66,16 @@ export default function PracticePage() {
     setQuiz([]);
     setSelectedAnswers({});
     setErrorMessage(null);
+    setSubmitted(false);
+    setScore(null);
 
     try {
       const formData = new FormData();
       formData.append("docId", docId);
-      formData.append("count", "5");
-      formData.append("difficulty", "medium");
-      const response = await fetch("http://127.0.0.1:8001/api/quiz", {
+      formData.append("count", String(questionCount));
+      formData.append("difficulty", difficulty);
+      formData.append("qtype", questionType);
+      const response = await fetch(`${BASE || "http://127.0.0.1:8001"}/api/quiz`, {
         method: "POST",
         body: formData,
       });
@@ -172,12 +180,33 @@ export default function PracticePage() {
   }
 
   function handleOptionSelect(questionId: string, optionIdx: number) {
+    if (submitted) return;
     setSelectedAnswers((prev) => ({ ...prev, [questionId]: optionIdx }));
   }
 
   // Removed: score and allAnswered (PDF-only)
 
   // No topic-based save: PDF-only mode
+
+  const allAnswered = quiz.length > 0 && quiz.every((q) => typeof selectedAnswers[q.id] === "number");
+
+  async function submitResults() {
+    if (!allAnswered || !docId) return;
+    // compute score
+    const s = quiz.reduce((acc, q) => {
+      const sel = selectedAnswers[q.id];
+      if (typeof sel === "number" && q.correctIndex >= 0 && sel === q.correctIndex) return acc + 1;
+      return acc;
+    }, 0);
+    setSubmitted(true);
+    setScore(s);
+    // Save attempt to backend
+    try {
+      await saveAttempt(userId, docId, s, quiz.length);
+    } catch (err) {
+      console.warn("Save attempt failed", err);
+    }
+  }
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-6">
@@ -219,6 +248,44 @@ export default function PracticePage() {
         >
           {generating ? "Generating..." : "Generate quiz"}
         </button>
+        <div className="flex items-center gap-2 text-sm text-neutral-300">
+          <label className="flex items-center gap-2">
+            <span>Count</span>
+            <input
+              type="number"
+              min={1}
+              max={25}
+              value={questionCount}
+              onChange={(e) => setQuestionCount(Math.min(25, Math.max(1, Number(e.target.value))))}
+              className="w-16 rounded-md border border-neutral-700 bg-neutral-900 px-2 py-1 text-neutral-100 focus:border-blue-500 focus:outline-none"
+            />
+          </label>
+          <label className="flex items-center gap-2">
+            <span>Difficulty</span>
+            <select
+              value={difficulty}
+              onChange={(e) => setDifficulty(e.target.value)}
+              className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-1 text-neutral-100 focus:border-blue-500 focus:outline-none"
+            >
+              <option value="easy">easy</option>
+              <option value="medium">medium</option>
+              <option value="hard">hard</option>
+            </select>
+          </label>
+          <label className="flex items-center gap-2">
+            <span>Type</span>
+            <select
+              value={questionType}
+              onChange={(e) => setQuestionType(e.target.value)}
+              className="rounded-md border border-neutral-700 bg-neutral-900 px-2 py-1 text-neutral-100 focus:border-blue-500 focus:outline-none"
+            >
+              <option value="auto">mixed</option>
+              <option value="mcq">MCQ</option>
+              <option value="true_false">True/False</option>
+              <option value="short_answer">Short answer</option>
+            </select>
+          </label>
+        </div>
         {docId && (
           <span className="text-sm text-neutral-400">
             Quiz will be generated from your uploaded PDF
@@ -241,15 +308,11 @@ export default function PracticePage() {
         )}
         {quiz.map((q, i) => {
           const selected = selectedAnswers[q.id];
-          const hasAnswered = typeof selected === "number";
           const correctOptionText =
             q.correctIndex >= 0 && q.correctIndex < q.options.length
               ? q.options[q.correctIndex]
               : q.answerText || "";
-          const showDetails =
-            hasAnswered ||
-            q.options.length === 0 ||
-            (!!q.answerText && q.answerText.length > 0 && (q.correctIndex === -1 || q.options.length === 0));
+          const showDetails = submitted;
           const referenceText = Array.isArray(q.references)
             ? q.references
                 .map((ref) => {
@@ -276,12 +339,14 @@ export default function PracticePage() {
                     const isSelected = selected === idx;
                     const isCorrectOption = q.correctIndex === idx && q.correctIndex !== -1;
                     const baseClasses = "w-full rounded-lg border border-neutral-800 px-4 py-3 text-left transition";
-                    const stateClasses = hasAnswered
+                    const stateClasses = submitted
                       ? isCorrectOption
                         ? "border-green-500 bg-green-900/20 text-green-100"
                         : isSelected
                         ? "border-red-500 bg-red-900/20 text-red-200"
                         : "opacity-80 text-neutral-300"
+                      : isSelected
+                      ? "border-blue-500 bg-neutral-800/60 text-neutral-100"
                       : "hover:border-blue-400 hover:bg-neutral-800/60 text-neutral-100";
                     return (
                       <button
@@ -323,6 +388,24 @@ export default function PracticePage() {
           );
         })}
       </div>
+
+      {/* Submit and result */}
+      {quiz.length > 0 && (
+        <div className="mt-6 flex items-center gap-3">
+          <button
+            onClick={submitResults}
+            disabled={!allAnswered || submitted}
+            className="rounded-lg bg-green-500 px-4 py-2 font-semibold text-neutral-950 hover:bg-green-400 focus:outline-none focus:ring-2 focus:ring-green-400 disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {submitted ? "Submitted" : allAnswered ? "Submit results" : "Answer all questions"}
+          </button>
+          {submitted && score !== null && (
+            <div className="text-sm text-neutral-300">
+              Score: {score} / {quiz.length}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 "use client";
 import { useMemo, useState } from "react";
-import { getUserId } from "../lib/api";
+import { BASE, getUserId } from "../lib/api";
 import MessageList from "../components/Chat/MessageList";
 import Composer from "../components/Chat/Composer";
 import CitationPanel from "../components/Chat/CitationPanel";
@@ -26,7 +26,7 @@ export default function ChatPage() {
       const formData = new FormData();
       formData.append("file", file);
       formData.append("userId", userId);
-      const response = await fetch("http://127.0.0.1:8001/api/upload", {
+      const response = await fetch(`${BASE || "http://127.0.0.1:8001"}/api/upload`, {
         method: "POST",
         body: formData,
       });
@@ -49,7 +49,7 @@ export default function ChatPage() {
         const formData = new FormData();
         formData.append("docId", docId);
         formData.append("query", text);
-        const response = await fetch("http://127.0.0.1:8001/api/chat", {
+        const response = await fetch(`${BASE || "http://127.0.0.1:8001"}/api/chat`, {
           method: "POST",
           body: formData,
         });
@@ -68,7 +68,7 @@ export default function ChatPage() {
   }
 
   return (
-    <div className="mx-auto max-w-7xl px-4">
+  <div className="mx-auto max-w-6xl px-4">
       {/* PDF Upload Section */}
       <div className="mb-6 rounded-xl border border-neutral-800 bg-neutral-900 p-6 shadow-[inset_0_1px_0_rgba(255,255,255,0.03),0_2px_10px_rgba(0,0,0,0.35)]">
         <h2 className="mb-4 flex items-center gap-2 text-xl font-semibold text-neutral-100">
@@ -98,13 +98,10 @@ export default function ChatPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-6 md:grid-cols-[280px_1fr_320px]">
-        {/* Left panel removed: PDF-only mode */}
-
-        {/* Center chat */}
+      <div className="flex flex-col items-center gap-6 md:flex-row md:items-start md:justify-center">
         <section
-          className="flex flex-col rounded-xl border border-neutral-800 bg-neutral-900 shadow-[inset_0_1px_0_rgba(255,255,255,0.03),0_2px_10px_rgba(0,0,0,0.35)]"
-          style={{ height: "calc(100vh - 320px)" }}
+          className="flex w-full max-w-3xl flex-col rounded-xl border border-neutral-800 bg-neutral-900 shadow-[inset_0_1px_0_rgba(255,255,255,0.03),0_2px_10px_rgba(0,0,0,0.35)]"
+          style={{ minHeight: "60vh" }}
         >
           <div className="flex-1 overflow-y-auto p-4">
             <MessageList messages={messages} />
@@ -114,8 +111,7 @@ export default function ChatPage() {
           </div>
         </section>
 
-        {/* Right citations */}
-        <aside className="h-fit rounded-xl border border-neutral-800 bg-neutral-900 p-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.03),0_2px_10px_rgba(0,0,0,0.35)]">
+        <aside className="w-full max-w-xs rounded-xl border border-neutral-800 bg-neutral-900 p-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.03),0_2px_10px_rgba(0,0,0,0.35)]">
           <CitationPanel citations={citations} />
         </aside>
       </div>

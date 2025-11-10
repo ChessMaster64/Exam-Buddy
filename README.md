@@ -20,6 +20,53 @@ You can start editing the page by modifying `app/page.tsx`. The page auto-update
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
+## PDF → Quiz Feature
+
+Upload a PDF (text-based or scanned). The backend will:
+
+1. Extract selectable text via `pdfminer.six`.
+2. OCR low-text pages with Tesseract (needs local install) & PyMuPDF rendering.
+3. Clean headers/footers and chunk content; build a FAISS vector index.
+4. Generate quiz questions (MCQ / T/F / short answer) using Gemini or an external provider.
+
+### Environment Variables
+
+Create `.env.local` (frontend) and server env vars for backend:
+
+```
+GEMINI_API_KEY=your_key_here
+GEMINI_MODEL=models/gemini-2.5-flash
+QUIZ_PROVIDER=gemini            # or external
+QUIZ_API_URL=                   # required if QUIZ_PROVIDER=external
+QUIZ_API_KEY=                   # optional external key
+VECTOR_DIR=./data/indexes
+SQLITE_PATH=./data/app.db
+```
+
+### Windows Tesseract Install
+
+1. Download installer: https://github.com/UB-Mannheim/tesseract/wiki
+2. Install (default path: `C:\Program Files\Tesseract-OCR`).
+3. Add that path to your system PATH or set `TESSERACT_CMD` environment variable.
+
+### Backend Setup
+
+```
+cd exam-backend
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python main.py
+```
+
+### Frontend Usage
+
+Navigate to `/practice`:
+1. Upload PDF.
+2. Adjust count, difficulty, type.
+3. Generate quiz and answer questions.
+4. Submit results (stored via `/attempts/save`).
+
 ## Learn More
 
 To learn more about Next.js, take a look at the following resources:

@@ -7,3 +7,10 @@ psycopg[binary] # if your RDS is PostgreSQL
 pymysql # if your RDS is MySQL
 httpx
 sqlalchemy
+pdfminer.six
+pymupdf
+pytesseract
+Pillow
+numpy
+faiss-cpu
+google-generativeai

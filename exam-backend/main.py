@@ -1,25 +1,41 @@
+import io
+import json
 import os
-VECTOR_DIR = os.getenv("VECTOR_DIR", "./data/indexes")
-SQLITE_PATH = os.getenv("SQLITE_PATH", "./data/app.db")
+import re
+import shutil
+import uuid
+import hashlib
 from pathlib import Path
+from typing import List, Optional, Tuple
+
+import faiss
+import httpx
+import numpy as np
+import google.generativeai as genai
 from fastapi import FastAPI, HTTPException, Form, Response, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.requests import Request
-from starlette.middleware.base import BaseHTTPMiddleware
 from pydantic import BaseModel
-from typing import List, Optional, Tuple
 from sqlalchemy import create_engine, text
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
 from urllib.parse import quote_plus
-import google.generativeai as genai
-import shutil
-import json
-import re
-import hashlib
-import uuid
-import re
-import numpy as np
-import faiss
-from pdfminer.high_level import extract_text
+
+try:
+    from pdfminer.high_level import extract_text  # type: ignore
+except Exception:
+    def extract_text(*args, **kwargs):  # type: ignore
+        return ""
+
+try:
+    import fitz  # type: ignore
+    import pytesseract
+    from PIL import Image
+except Exception:
+    fitz = None  # type: ignore
+    pytesseract = None  # type: ignore
+    Image = None  # type: ignore
+
+OCR_AVAILABLE = all(obj is not None for obj in (fitz, pytesseract, Image))
 
 
 # ---------- LLM config ----------
@@ -31,6 +47,63 @@ if GEMINI_API_KEY:
 else:
     gemini_client = None
 print(f"LLM: using model={GEMINI_MODEL}, api_key_set={bool(GEMINI_API_KEY)}")
+
+
+def extract_text_from_response(resp) -> str:
+    """Safely pull text from Gemini response even when quick accessor is unavailable."""
+    if resp is None:
+        return ""
+    segments: List[str] = []
+    try:
+        text_value = getattr(resp, "text", None)
+    except Exception:
+        text_value = None
+    if isinstance(text_value, str) and text_value.strip():
+        segments.append(text_value.strip())
+    candidates = getattr(resp, "candidates", None) or []
+    for cand in candidates:
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) if content is not None else None
+        for part in parts or []:
+            text_part = getattr(part, "text", None)
+            if isinstance(text_part, str) and text_part.strip():
+                segments.append(text_part.strip())
+    if segments:
+        ordered_unique: List[str] = []
+        for seg in segments:
+            if seg not in ordered_unique:
+                ordered_unique.append(seg)
+        return "\n".join(ordered_unique).strip()
+
+    if isinstance(resp, str):
+        return resp.strip()
+    if isinstance(resp, dict):
+        try:
+            return json.dumps(resp)
+        except Exception:
+            return str(resp)
+    return str(resp).strip()
+
+
+_JSON_DECODER = json.JSONDecoder()
+
+
+def extract_first_json_payload(raw_text: str):
+    if not raw_text:
+        return None
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*\n?", "", cleaned)
+        cleaned = re.sub(r"\n?```\s*$", "", cleaned)
+    length = len(cleaned)
+    for idx, ch in enumerate(cleaned):
+        if ch in "[{":
+            try:
+                obj, _ = _JSON_DECODER.raw_decode(cleaned[idx:])
+                return obj
+            except Exception:
+                continue
+    return None
 
 
 def run_gemini(question: str, topic_ids: List[str]) -> str:
@@ -47,8 +120,8 @@ def run_gemini(question: str, topic_ids: List[str]) -> str:
             prompt,
             generation_config={"temperature": 0.3, "max_output_tokens": 350}
         )
-        text_out = response.text if hasattr(response, 'text') else ""
-        return text_out.strip() or "Sorry, no answer was generated."
+        text_out = extract_text_from_response(response)
+        return text_out or "Sorry, no answer was generated."
     except Exception as e:
         return f"LLM error: {e}"
 
@@ -128,28 +201,105 @@ print("BOOT: CORS wired")
 # Configurable directories
 VECTOR_DIR = os.getenv("VECTOR_DIR", "./data/indexes")
 SQLITE_PATH = os.getenv("SQLITE_PATH", "./data/app.db")
+STORAGE_DIR = os.getenv("STORAGE_DIR", "./storage")
 
 def ensure_dirs():
-    storage_dir = globals().get("STORAGE_DIR", "./storage")
-    Path(storage_dir).mkdir(parents=True, exist_ok=True)
+    Path(STORAGE_DIR).mkdir(parents=True, exist_ok=True)
     Path(VECTOR_DIR).mkdir(parents=True, exist_ok=True)
     Path("./data").mkdir(parents=True, exist_ok=True)
 
 def pdf_to_text(pdf_path, text_path):
+    """Extract text from a PDF with hybrid strategy:
+    1. Try pdfminer for selectable text.
+    2. For pages with insufficient text, render page via PyMuPDF & OCR with Tesseract.
+    Caches output as JSON list of {page, text}.
+    """
     if Path(text_path).exists():
-        with open(text_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    text = extract_text(pdf_path)
-    pages = text.split("\f")
-    page_map = [{"page": i+1, "text": p.strip()} for i, p in enumerate(pages) if p.strip()]
+        try:
+            with open(text_path, "r", encoding="utf-8") as f:
+                cached = json.load(f)
+            # Basic validation of cache
+            if isinstance(cached, list) and all(isinstance(p, dict) and "page" in p for p in cached):
+                return cached
+        except Exception:
+            pass  # fall through to fresh extraction
+
+    page_map = []
+    # First pass: pdfminer (fast for text-based PDFs)
+    try:
+        raw_text = extract_text(pdf_path)
+        miner_pages = raw_text.split("\f")
+    except Exception:
+        miner_pages = []
+
+    doc = None
+    if OCR_AVAILABLE:
+        try:
+            doc = fitz.open(pdf_path)  # type: ignore[attr-defined]
+        except Exception as doc_err:
+            print(f"[WARN] PyMuPDF failed, falling back to pdfminer only: {doc_err}")
+            doc = None
+
+    total_pages = 0
+    if doc is not None:
+        total_pages = doc.page_count
+    elif miner_pages:
+        total_pages = len(miner_pages)
+    else:
+        raise RuntimeError("Unable to read PDF content from PDF.")
+
+    for page_index in range(total_pages):
+        page_no = page_index + 1
+        mined = miner_pages[page_index].strip() if page_index < len(miner_pages) else ""
+        # Heuristic: if mined text is too short (<30 chars), attempt OCR
+        if len(mined) < 30 and doc is not None and OCR_AVAILABLE:
+            try:
+                page = doc.load_page(page_index)
+                pix = page.get_pixmap(matrix=fitz.Matrix(2, 2))  # 2x for better OCR resolution
+                img_bytes = pix.tobytes("png")
+                img = Image.open(io.BytesIO(img_bytes))
+                ocr_text = pytesseract.image_to_string(img)
+                combined = (mined + "\n" + ocr_text).strip()
+                mined = combined if combined else mined
+            except Exception as ocr_err:
+                print(f"[WARN] OCR failed on page {page_no}: {ocr_err}")
+        page_map.append({"page": page_no, "text": mined})
+
+    # Filter empty pages but keep order
+    page_map = [p for p in page_map if p.get("text", "").strip()]
+
+    if doc is not None:
+        doc.close()
+
     with open(text_path, "w", encoding="utf-8") as f:
         json.dump(page_map, f)
     return page_map
 
 def chunk_text(page_map, chunk_size=1000, overlap=150):
+    def _clean_line(line: str) -> str:
+        # remove page numbers and common header/footer artifacts
+        line = re.sub(r"^\s*Page\s+\d+\s*(of\s*\d+)?\s*$", "", line, flags=re.IGNORECASE)
+        line = re.sub(r"^\s*\d+\s*$", "", line)
+        return line.strip()
+
+    # Identify repeated header/footer lines to drop
+    freq = {}
+    for page in page_map:
+        for ln in [line.strip() for line in page["text"].splitlines() if line.strip()]:
+            freq[ln] = freq.get(ln, 0) + 1
+    # Any line appearing on >30% pages considered boilerplate
+    threshold = max(2, int(0.3 * max(1, len(page_map))))
+    boiler = {ln for ln, c in freq.items() if c >= threshold and len(ln) < 120}
+
     chunks = []
     for page in page_map:
-        text = page["text"]
+        # clean lines
+        lines = [
+            clean
+            for clean in (_clean_line(ln) for ln in page["text"].splitlines())
+            if clean and clean not in boiler
+        ]
+        text = " ".join(lines)
         tokens = text.split()
         i = 0
         while i < len(tokens):
@@ -203,6 +353,7 @@ ensure_dirs()
 
 def normalize_quiz_items(items: List, max_items: int) -> List[dict]:
     normalized = []
+    seen_questions = set()
     for idx, item in enumerate(items):
         if len(normalized) >= max_items:
             break
@@ -286,9 +437,15 @@ def normalize_quiz_items(items: List, max_items: int) -> List[dict]:
             explanation = question
             answer_text = question
 
+        if question.lstrip().startswith('{"quiz"'):
+            continue
         question = question or f"Question {idx + 1}"
         if not answer_text and explanation:
             answer_text = explanation
+        norm_key = question.lower()
+        if norm_key and norm_key in seen_questions:
+            continue
+        seen_questions.add(norm_key)
         normalized.append(
             {
                 "id": item_id,
@@ -323,6 +480,8 @@ def coerce_quiz_from_text(raw_text: str, max_items: int) -> List[dict]:
         question = match.group(1).strip()
         answer = (match.group(2) or "").strip()
         if not question:
+            continue
+        if question.lstrip().startswith('{"quiz"'):
             continue
         quizzes.append(
             {
@@ -388,6 +547,8 @@ def coerce_quiz_from_text(raw_text: str, max_items: int) -> List[dict]:
             question_text = " ".join(question_lines).strip() if question_lines else lines[0]
             if not question_text:
                 question_text = f"Question {len(quizzes) + 1}"
+            if question_text.lstrip().startswith('{"quiz"'):
+                continue
 
             correct_index = -1
             answer_text = answer_hint
@@ -447,6 +608,7 @@ def coerce_quiz_from_text(raw_text: str, max_items: int) -> List[dict]:
 
 def normalize_flashcard_items(items: List, max_items: int) -> List[dict]:
     normalized = []
+    seen_fronts = set()
     for idx, item in enumerate(items):
         if len(normalized) >= max_items:
             break
@@ -509,6 +671,12 @@ def normalize_flashcard_items(items: List, max_items: int) -> List[dict]:
         front = front or f"Flashcard {idx + 1}"
         if not back:
             back = front  # Ensure back always has content
+        if front.lstrip().startswith('{"deck_title"'):
+            continue
+        norm_front = front.lower()
+        if norm_front in seen_fronts:
+            continue
+        seen_fronts.add(norm_front)
         normalized.append(
             {
                 "id": card_id,
@@ -670,40 +838,47 @@ def health():
 @app.post("/attempts/save")
 def save_attempt(userId: str = Form(...), topicId: str = Form(...), score: int = Form(...), total: int = Form(...)):
     if not ENGINE:
-        raise HTTPException(status_code=500, detail="DB not configured")
-    with ENGINE.begin() as conn:
-        conn.execute(
-            text(
-                "INSERT INTO quiz_attempts(user_id, topic_id, score, total) "
-                "VALUES (:u,:t,:s,:tot)"
-            ),
-            {"u": userId, "t": topicId, "s": score, "tot": total},
-        )
-    return {"ok": True}
+        return {"ok": False, "error": "db-not-configured"}
+    try:
+        with ENGINE.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO quiz_attempts(user_id, topic_id, score, total) "
+                    "VALUES (:u,:t,:s,:tot)"
+                ),
+                {"u": userId, "t": topicId, "s": score, "tot": total},
+            )
+        return {"ok": True}
+    except Exception as err:
+        print(f"[WARN] save_attempt failed: {err}")
+        return {"ok": False, "error": "db-write-failed"}
 
 
 @app.get("/profile/{userId}")
 def profile(userId: str):
     if not ENGINE:
-        raise HTTPException(status_code=500, detail="DB not configured")
-    with ENGINE.begin() as conn:
-        row = conn.execute(
-            text(
-                "SELECT COUNT(*) AS quizzes, "
-                "COALESCE(ROUND(AVG(score * 100 / NULLIF(total,0))),0) AS accuracy "
-                "FROM quiz_attempts WHERE user_id=:u"
-            ),
-            {"u": userId},
-        ).mappings().first()
-    return {"quizzes": int(row["quizzes"]), "accuracy": int(row["accuracy"]), "streak": 0}
+        return {"quizzes": 0, "accuracy": 0, "streak": 0}
+    try:
+        with ENGINE.begin() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT COUNT(*) AS quizzes, "
+                    "COALESCE(ROUND(AVG(score * 100 / NULLIF(total,0))),0) AS accuracy "
+                    "FROM quiz_attempts WHERE user_id=:u"
+                ),
+                {"u": userId},
+            ).mappings().first()
+        return {"quizzes": int(row["quizzes"]), "accuracy": int(row["accuracy"]), "streak": 0}
+    except Exception as err:
+        print(f"[WARN] profile lookup failed: {err}")
+        return {"quizzes": 0, "accuracy": 0, "streak": 0}
 
 
 def presign_asset_upload(filename: str):
     if not filename:
         raise HTTPException(status_code=400, detail="filename is required")
     # Local file path for upload
-    storage_dir = globals().get("STORAGE_DIR", "./storage")
-    file_path = Path(storage_dir) / "user-uploads" / filename
+    file_path = Path(STORAGE_DIR) / "user-uploads" / filename
     file_path.parent.mkdir(parents=True, exist_ok=True)
     # Return a dummy local URL for upload
     url = f"/storage/user-uploads/{filename}"
@@ -718,8 +893,7 @@ async def upload_pdf(userId: str = Form(None), file: UploadFile = File(...)):
     if not userId or userId.strip() == "":
         userId = "user-123"
     docId = str(uuid.uuid4())
-    storage_dir = globals().get("STORAGE_DIR", "./storage")
-    user_dir = Path(storage_dir) / userId / docId
+    user_dir = Path(STORAGE_DIR) / userId / docId
     user_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = user_dir / "raw.pdf"
     with open(pdf_path, "wb") as f:
@@ -731,9 +905,81 @@ async def upload_pdf(userId: str = Form(None), file: UploadFile = File(...)):
             p["docId"] = docId
         chunks = chunk_text(page_map)
         build_vector_index(docId, chunks)
-        return {"docId": docId, "title": file.filename, "pages": len(page_map)}
+        return {"docId": docId, "title": file.filename, "pages": len(page_map), "extractedChars": sum(len(p['text']) for p in page_map)}
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Cannot proceed: PDF text unavailable. Error: {str(e)}")
+
+
+@app.post("/api/upload-and-quiz")
+async def upload_and_quiz(
+    userId: str = Form(None),
+    file: UploadFile = File(...),
+    count: int = Form(5),
+    difficulty: str = Form("medium"),
+):
+    """Single-call convenience: upload PDF, extract (with OCR), build index, and generate quiz."""
+    if not gemini_client:
+        raise HTTPException(status_code=500, detail="Gemini API not configured")
+    if not userId or userId.strip() == "":
+        userId = "user-123"
+    docId = str(uuid.uuid4())
+    user_dir = Path(STORAGE_DIR) / userId / docId
+    user_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = user_dir / "raw.pdf"
+    with open(pdf_path, "wb") as f:
+        shutil.copyfileobj(file.file, f)
+    text_path = user_dir / "text.json"
+    try:
+        page_map = pdf_to_text(str(pdf_path), str(text_path))
+        for p in page_map:
+            p["docId"] = docId
+        chunks = chunk_text(page_map)
+        build_vector_index(docId, chunks)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"PDF processing failed: {e}")
+
+    # Generate quiz immediately using existing logic
+    try:
+        # Reuse a slice of chunks for context
+        context_chunks = chunks[:10]
+        context = "\n\n".join([f"[Page {c['page']}]: {c['text']}" for c in context_chunks])
+        system = (
+            "You are PDFStudyAssistant. Generate helpful quiz questions from the provided PDF excerpts. "
+            "Return JSON with a `quiz` array of objects containing question text, answer, explanation, and page references. "
+            "Prefer multiple-choice when possible; include answer and brief rationale."
+        )
+        prompt = (
+            f"{system}\n\nPDF Content:\n{context}\n\nGenerate {count} {difficulty} difficulty questions focused on key concepts."
+        )
+        model = gemini_client.GenerativeModel(GEMINI_MODEL)
+        response = model.generate_content(
+            prompt,
+            generation_config={"temperature": 0.6, "max_output_tokens": 2000},
+        )
+        result_text = getattr(response, "text", "")
+        quiz_items: List[dict] = []
+        if result_text.strip():
+            json_match = re.search(r"\{.*\}", result_text, re.DOTALL)
+            if json_match:
+                try:
+                    parsed = json.loads(json_match.group())
+                    if isinstance(parsed, dict) and isinstance(parsed.get("quiz"), list):
+                        quiz_items = normalize_quiz_items(parsed["quiz"], count)
+                    elif isinstance(parsed, list):
+                        quiz_items = normalize_quiz_items(parsed, count)
+                except Exception:
+                    pass
+            if not quiz_items:
+                quiz_items = coerce_quiz_from_text(result_text, count)
+        return {
+            "docId": docId,
+            "title": file.filename,
+            "pages": len(page_map),
+            "quiz": quiz_items,
+            "raw": result_text[:1000],
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Quiz generation failed: {e}")
 
 
 # ---------- PDF-Based Chat Endpoint ----------
@@ -764,7 +1010,7 @@ async def pdf_chat(docId: str = Form(...), query: str = Form(...)):
             prompt,
             generation_config={"temperature": 0.3, "max_output_tokens": 500}
         )
-        answer = response.text if hasattr(response, 'text') else "Sorry, no answer was generated."
+        answer = extract_text_from_response(response) or "Sorry, no answer was generated."
         print("[DEBUG] /api/chat raw Gemini response:\n", answer)
         # Extract unique pages for references
         pages = list(set([c['page'] for c in chunks]))
@@ -782,53 +1028,90 @@ async def pdf_chat(docId: str = Form(...), query: str = Form(...)):
 
 
 # ---------- PDF-Based Quiz Endpoint ----------
+QUIZ_PROVIDER = os.getenv("QUIZ_PROVIDER", "gemini")  # "gemini" | "external"
+QUIZ_API_URL = os.getenv("QUIZ_API_URL", "")
+QUIZ_API_KEY = os.getenv("QUIZ_API_KEY", "")
+
+
 @app.post("/api/quiz")
-async def pdf_quiz(docId: str = Form(...), count: int = Form(5), difficulty: str = Form("medium")):
+async def pdf_quiz(
+    docId: str = Form(...),
+    count: int = Form(5),
+    difficulty: str = Form("medium"),
+    qtype: str = Form("auto"),  # mcq|true_false|short_answer|auto
+):
     if not gemini_client:
-        raise HTTPException(status_code=500, detail="Gemini API not configured")
+        if QUIZ_PROVIDER != "external":
+            raise HTTPException(status_code=500, detail="Quiz provider not configured")
     
     # Retrieve chunks for quiz generation
     chunks = search_chunks(docId, "", top_k=10)
     if not chunks:
         raise HTTPException(status_code=404, detail="No content found in PDF")
     
+    # Concatenate a clean text body for optional external API
+    full_text = "\n\n".join([c["text"] for c in chunks if c.get("text")])
+
+    # External provider flow
+    if QUIZ_PROVIDER == "external" and QUIZ_API_URL:
+        try:
+            headers = {"Content-Type": "application/json"}
+            if QUIZ_API_KEY:
+                headers["Authorization"] = f"Bearer {QUIZ_API_KEY}"
+            payload = {
+                "text": full_text,
+                "count": count,
+                "difficulty": difficulty,
+                "type": qtype,
+            }
+            async with httpx.AsyncClient(timeout=60) as client:
+                resp = await client.post(QUIZ_API_URL, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+            items = data.get("quiz") if isinstance(data, dict) else data
+            quiz_items = normalize_quiz_items(items or [], count)
+            return {"quiz": quiz_items}
+        except Exception as e:
+            print("[ERROR] external quiz provider:", e)
+            # fall back to Gemini below
+
+    # Gemini provider (default)
     context = "\n\n".join([f"[Page {c['page']}]: {c['text']}" for c in chunks])
-    
+    type_hint = {
+        "mcq": "multiple-choice",
+        "true_false": "true/false",
+        "short_answer": "short answer",
+        "auto": "mixed",
+    }.get(qtype, "mixed")
     system = (
         "You are PDFStudyAssistant. Generate helpful quiz questions from the provided PDF excerpts. "
-        "Prefer returning JSON with a `quiz` array of objects containing question text, answer, explanation, and page references. "
-        "If JSON is not convenient, provide clearly structured text with questions and answers."
+        "Return ONLY valid JSON without any markdown formatting or code blocks. "
+        "Format: {\"quiz\": [{\"question\": \"text\", \"options\": [\"A\", \"B\", \"C\", \"D\"], \"correct_answer\": \"B\", \"explanation\": \"why\", \"references\": \"Page X\"}]}"
     )
     prompt = (
-        f"{system}\n\nPDF Content:\n{context}\n\nGenerate {count} {difficulty} difficulty questions that focus on the most important facts."
+        f"{system}\n\nPDF Content:\n{context}\n\nGenerate {count} {difficulty} {type_hint} questions focused on key concepts. Return raw JSON only."
     )
-    
     try:
         model = gemini_client.GenerativeModel(GEMINI_MODEL)
         response = model.generate_content(
             prompt,
-            generation_config={"temperature": 0.6, "max_output_tokens": 2000}
+            generation_config={"temperature": 0.5, "max_output_tokens": 2000}
         )
-        # Defensive: check for valid text output
-        result_text = getattr(response, 'text', None)
+        result_text = extract_text_from_response(response)
         print("[DEBUG] /api/quiz raw Gemini response:\n", result_text)
-        if not result_text or not isinstance(result_text, str) or not result_text.strip():
-            return {"quiz": [], "error": "No quiz could be generated from the PDF. Try a different document or ask a different question."}
+        if not result_text:
+            return {"quiz": [], "error": "No quiz could be generated from the PDF. Try a different document or adjust parameters."}
 
         quiz_items: List[dict] = []
-        json_match = re.search(r"\{.*\}", result_text, re.DOTALL)
-        if json_match:
-            try:
-                parsed = json.loads(json_match.group())
-                if isinstance(parsed, dict) and isinstance(parsed.get("quiz"), list):
-                    quiz_items = normalize_quiz_items(parsed["quiz"], count)
-                elif isinstance(parsed, list):
-                    quiz_items = normalize_quiz_items(parsed, count)
-                elif isinstance(parsed, dict):
-                    quiz_items = normalize_quiz_items(list(parsed.values()), count)
-            except Exception as je:
-                print("[ERROR] /api/quiz JSON parse error:", je)
-                print("[DEBUG] /api/quiz raw Gemini response (parse error):\n", result_text)
+        parsed_json = extract_first_json_payload(result_text)
+
+        if parsed_json is not None:
+            if isinstance(parsed_json, dict) and isinstance(parsed_json.get("quiz"), list):
+                quiz_items = normalize_quiz_items(parsed_json["quiz"], count)
+            elif isinstance(parsed_json, list):
+                quiz_items = normalize_quiz_items(parsed_json, count)
+            elif isinstance(parsed_json, dict):
+                quiz_items = normalize_quiz_items(list(parsed_json.values()), count)
 
         if not quiz_items:
             quiz_items = coerce_quiz_from_text(result_text, count)
@@ -860,49 +1143,45 @@ async def pdf_flashcards(docId: str = Form(...), count: int = Form(10)):
     
     system = (
         "You are PDFStudyAssistant. Generate helpful study flashcards from the provided PDF excerpts. "
-        "Prefer returning JSON with a `deck_title` and `cards` containing a front and back. "
-        "If JSON is not convenient, provide clearly formatted text that lists terms with their explanations."
+        "Return ONLY valid JSON without any markdown formatting or code blocks. "
+        "Format: {\"deck_title\": \"title\", \"cards\": [{\"front\": \"question/term\", \"back\": \"answer/definition\"}]}"
     )
     prompt = (
-        f"{system}\n\nPDF Content:\n{context}\n\nCreate {count} concise flashcards that summarize the essential points."
+        f"{system}\n\nPDF Content:\n{context}\n\nCreate {count} concise flashcards that summarize the essential points. Return raw JSON only."
     )
     
     try:
         model = gemini_client.GenerativeModel(GEMINI_MODEL)
         response = model.generate_content(
             prompt,
-            generation_config={"temperature": 0.6, "max_output_tokens": 2000}
+            generation_config={"temperature": 0.5, "max_output_tokens": 2000}
         )
         # Defensive: check for valid text output
-        result_text = getattr(response, 'text', None)
+        result_text = extract_text_from_response(response)
         print("[DEBUG] /api/flashcards raw Gemini response:\n", result_text)
-        if not result_text or not isinstance(result_text, str) or not result_text.strip():
+        if not result_text:
             return {"deck_title": "Flashcards", "cards": [], "error": "No flashcards could be generated from the PDF. Try a different document or ask a different question."}
 
         cards: List[dict] = []
         deck_title = "Flashcards from PDF"
 
-        json_match = re.search(r"\{.*\}", result_text, re.DOTALL)
-        if json_match:
-            try:
-                parsed = json.loads(json_match.group())
-                if isinstance(parsed, dict):
-                    potential_cards = []
-                    if isinstance(parsed.get("cards"), list):
-                        potential_cards = parsed["cards"]
-                    elif any(isinstance(v, list) for v in parsed.values()):
-                        for value in parsed.values():
-                            if isinstance(value, list):
-                                potential_cards.extend(value)
-                    else:
-                        potential_cards = list(parsed.values())
-                    deck_title = str(parsed.get("deck_title") or deck_title)
-                    cards = normalize_flashcard_items(potential_cards, count)
-                elif isinstance(parsed, list):
-                    cards = normalize_flashcard_items(parsed, count)
-            except Exception as je:
-                print("[ERROR] /api/flashcards JSON parse error:", je)
-                print("[DEBUG] /api/flashcards raw Gemini response (parse error):\n", result_text)
+        parsed_json = extract_first_json_payload(result_text)
+
+        if parsed_json is not None:
+            if isinstance(parsed_json, dict):
+                potential_cards: List[dict] = []
+                if isinstance(parsed_json.get("cards"), list):
+                    potential_cards = parsed_json["cards"]
+                elif any(isinstance(v, list) for v in parsed_json.values()):
+                    for value in parsed_json.values():
+                        if isinstance(value, list):
+                            potential_cards.extend(value)
+                else:
+                    potential_cards = list(parsed_json.values())
+                deck_title = str(parsed_json.get("deck_title") or deck_title)
+                cards = normalize_flashcard_items(potential_cards, count)
+            elif isinstance(parsed_json, list):
+                cards = normalize_flashcard_items(parsed_json, count)
 
         if not cards:
             cards = coerce_flashcards_from_text(result_text, count)
